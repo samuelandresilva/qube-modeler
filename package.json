@@ -32,6 +32,7 @@
       "build/icon.png"
     ],
     "win": {
+      "artifactName": "Qube-Modeler-${version}-windows-${arch}.${ext}",
       "target": [
         {
           "target": "nsis",
@@ -51,9 +52,11 @@
       ]
     },
     "linux": {
+      "artifactName": "Qube-Modeler-${version}-linux-${arch}.${ext}",
       "icon": "build/icons/app/icon.png"
     },
     "mac": {
+      "artifactName": "Qube-Modeler-${version}-macos-${arch}.${ext}",
       "icon": "build/icons/app/icon.icns",
       "category": "public.app-category.developer-tools",
       "darkModeSupport": true,
