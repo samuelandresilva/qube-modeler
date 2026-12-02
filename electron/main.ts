@@ -6,13 +6,21 @@ import {
   Menu,
   nativeImage,
   OpenDialogOptions,
+  safeStorage,
   shell,
   type WebContents,
 } from "electron";
-import { open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { open, readFile, rename, unlink, writeFile, readdir, mkdir } from "node:fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
-import { createQbmFile, parseQbmFile, type QbmFlywayConfig } from "../src/core/qbm/qbm-file";
+import pg from "pg";
+const { Client } = pg;
+import {
+  createQbmFile,
+  parseQbmFile,
+  type QbmFlywayConfig,
+  type QbmDatabaseConnectionConfig,
+} from "../src/core/qbm/qbm-file";
 import { loadWindowState, trackWindowState } from "./window-state";
 import type { DatabaseProject } from "../src/core/model/types";
 import type {
@@ -21,6 +29,14 @@ import type {
   ExportMigrationSqlResult,
   RecentProject,
   OpenProjectFileResult,
+  SelectDirectoryResult,
+  GetDirectoryFilesResult,
+  ExportMigrationsBatchResult,
+  TestDbConnectionResult,
+  FetchFlywayHistoryResult,
+  RepairFlywayResult,
+  FlywayHistoryRecord,
+  AppSettings,
 } from "../src/core/qbm/ipc-types";
 
 
@@ -97,6 +113,8 @@ process.env["ELECTRON_DISABLE_SECURITY_WARNINGS"] = "true";
 
 let mainWindow: BrowserWindow | null = null;
 let isWindowCloseConfirmed = false;
+let isBeforeQuitActive = false;
+let shouldQuitAfterClose = false;
 let closeRequestFallbackTimer: NodeJS.Timeout | null = null;
 
 const qbmFileFilter = [{ name: "Qube Modeler Project", extensions: ["qbm"] }];
@@ -365,6 +383,382 @@ function configureProjectIpc() {
       }
     },
   );
+
+  ipcMain.handle(
+    "qbm:select-directory",
+    async (event): Promise<SelectDirectoryResult> => {
+      try {
+        const owner = getOwnerWindow(event.sender);
+        const options: OpenDialogOptions = {
+          title: "Select Migrations Directory",
+          properties: ["openDirectory", "createDirectory"],
+        };
+        const result = owner
+          ? await dialog.showOpenDialog(owner, options)
+          : await dialog.showOpenDialog(options);
+
+        if (result.canceled || result.filePaths.length === 0) {
+          return { canceled: true };
+        }
+
+        return { canceled: false, directoryPath: result.filePaths[0] };
+      } catch (error) {
+        return {
+          canceled: false,
+          error: `Could not select directory: ${getErrorMessage(error)}`,
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "qbm:get-directory-files",
+    async (_event, directoryPath: unknown): Promise<GetDirectoryFilesResult> => {
+      try {
+        if (typeof directoryPath !== "string" || !directoryPath.trim()) {
+          return { files: [] };
+        }
+        const entries = await readdir(directoryPath, { withFileTypes: true });
+        const files = entries
+          .filter((entry) => entry.isFile())
+          .map((entry) => entry.name);
+        return { files };
+      } catch (error) {
+        return { error: `Could not read directory files: ${getErrorMessage(error)}` };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "qbm:export-migrations-batch",
+    async (_event, payload: unknown): Promise<ExportMigrationsBatchResult> => {
+      try {
+        if (
+          !isRecord(payload) ||
+          typeof payload.directoryPath !== "string" ||
+          !Array.isArray(payload.files)
+        ) {
+          throw new Error("Invalid batch export request.");
+        }
+
+        const dir = payload.directoryPath;
+        await mkdir(dir, { recursive: true });
+
+        const exportedFiles: string[] = [];
+
+        for (const item of payload.files) {
+          if (
+            isRecord(item) &&
+            typeof item.fileName === "string" &&
+            typeof item.sql === "string"
+          ) {
+            const targetPath = path.join(dir, item.fileName);
+            await writeFile(targetPath, item.sql, "utf8");
+            exportedFiles.push(item.fileName);
+          }
+        }
+
+        return { canceled: false, count: exportedFiles.length, exportedFiles };
+      } catch (error) {
+        return {
+          canceled: false,
+          error: `Could not export migrations batch: ${getErrorMessage(error)}`,
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "qbm:test-db-connection",
+    async (_event, config: unknown): Promise<TestDbConnectionResult> => {
+      if (!isRecord(config) || typeof config.host !== "string" || typeof config.database !== "string" || typeof config.user !== "string") {
+        return { success: false, error: "Invalid database connection parameters." };
+      }
+
+      const client = new Client({
+        host: String(config.host),
+        port: Number(config.port) || 5432,
+        database: String(config.database),
+        user: String(config.user),
+        password: typeof config.password === "string" ? config.password : undefined,
+        ssl: config.ssl ? { rejectUnauthorized: false } : false,
+        connectionTimeoutMillis: 5000,
+      });
+
+      try {
+        await client.connect();
+        const res = await client.query<{ version: string }>("SELECT version()");
+        await client.end();
+        const serverVersion = res.rows[0]?.version || "PostgreSQL";
+        return { success: true, serverVersion };
+      } catch (error) {
+        await client.end().catch(() => {});
+        return { success: false, error: getErrorMessage(error) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "qbm:fetch-flyway-history",
+    async (_event, config: unknown): Promise<FetchFlywayHistoryResult> => {
+      if (!isRecord(config) || typeof config.host !== "string" || typeof config.database !== "string" || typeof config.user !== "string") {
+        return { success: false, error: "Invalid database connection parameters." };
+      }
+
+      const schema = typeof config.schema === "string" && config.schema.trim() ? config.schema.trim() : "public";
+      const client = new Client({
+        host: String(config.host),
+        port: Number(config.port) || 5432,
+        database: String(config.database),
+        user: String(config.user),
+        password: typeof config.password === "string" ? config.password : undefined,
+        ssl: config.ssl ? { rejectUnauthorized: false } : false,
+        connectionTimeoutMillis: 5000,
+      });
+
+      try {
+        await client.connect();
+        // Check if flyway table exists
+        const tableCheck = await client.query<{ exists: boolean }>(
+          `SELECT EXISTS (
+            SELECT FROM information_schema.tables 
+            WHERE table_schema = $1 AND table_name = 'flyway_schema_history'
+          ) as exists`,
+          [schema]
+        );
+
+        if (!tableCheck.rows[0]?.exists) {
+          await client.end();
+          return { success: true, history: [] };
+        }
+
+        const query = `
+          SELECT 
+            installed_rank as "installedRank",
+            version,
+            description,
+            type,
+            script,
+            checksum,
+            installed_by as "installedBy",
+            installed_on::text as "installedOn",
+            execution_time as "executionTime",
+            success
+          FROM "${schema}"."flyway_schema_history"
+          ORDER BY installed_rank ASC
+        `;
+
+        const res = await client.query<FlywayHistoryRecord>(query);
+        await client.end();
+        return { success: true, history: res.rows };
+      } catch (error) {
+        await client.end().catch(() => {});
+        return { success: false, error: getErrorMessage(error) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "qbm:repair-flyway-failed-migrations",
+    async (_event, config: unknown): Promise<RepairFlywayResult> => {
+      if (!isRecord(config) || typeof config.host !== "string" || typeof config.database !== "string" || typeof config.user !== "string") {
+        return { success: false, error: "Invalid database connection parameters." };
+      }
+
+      const schema = typeof config.schema === "string" && config.schema.trim() ? config.schema.trim() : "public";
+      const client = new Client({
+        host: String(config.host),
+        port: Number(config.port) || 5432,
+        database: String(config.database),
+        user: String(config.user),
+        password: typeof config.password === "string" ? config.password : undefined,
+        ssl: config.ssl ? { rejectUnauthorized: false } : false,
+        connectionTimeoutMillis: 5000,
+      });
+
+      try {
+        await client.connect();
+        const deleteRes = await client.query(
+          `DELETE FROM "${schema}"."flyway_schema_history" WHERE success = false`
+        );
+        await client.end();
+        const deletedCount = deleteRes.rowCount ?? 0;
+        return {
+          success: true,
+          message: deletedCount === 0
+            ? "No failed migrations found to repair."
+            : `Successfully repaired ${deletedCount} failed migration record(s).`,
+        };
+      } catch (error) {
+        await client.end().catch(() => {});
+        return { success: false, error: getErrorMessage(error) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "qbm:get-project-db-connection",
+    async (_event, filePath: string): Promise<QbmDatabaseConnectionConfig | null> => {
+      if (typeof filePath !== "string" || !filePath.trim()) return null;
+      const key = path.normalize(filePath).toLowerCase();
+      const store = await readDbConnectionsStore();
+      const entry = store[key];
+      if (!entry) return null;
+
+      let password: string | undefined;
+      if (entry.encryptedPassword && safeStorage.isEncryptionAvailable()) {
+        try {
+          const buffer = Buffer.from(entry.encryptedPassword, "base64");
+          password = safeStorage.decryptString(buffer);
+        } catch (err) {
+          console.error("Failed to decrypt stored password:", err);
+        }
+      }
+
+      return {
+        host: entry.host,
+        port: entry.port,
+        database: entry.database,
+        user: entry.user,
+        schema: entry.schema,
+        ssl: entry.ssl,
+        password,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    "qbm:save-project-db-connection",
+    async (_event, payload: unknown): Promise<boolean> => {
+      if (!isRecord(payload) || typeof payload.filePath !== "string" || !payload.filePath.trim()) {
+        return false;
+      }
+      const key = path.normalize(payload.filePath).toLowerCase();
+      const store = await readDbConnectionsStore();
+      const connection = payload.connection;
+
+      if (!connection || !isRecord(connection) || typeof connection.host !== "string") {
+        if (store[key]) {
+          delete store[key];
+          await writeDbConnectionsStore(store);
+        }
+        return true;
+      }
+
+      let encryptedPassword: string | undefined;
+      if (typeof connection.password === "string" && connection.password && safeStorage.isEncryptionAvailable()) {
+        try {
+          const encryptedBuffer = safeStorage.encryptString(connection.password);
+          encryptedPassword = encryptedBuffer.toString("base64");
+        } catch (err) {
+          console.error("Failed to encrypt password:", err);
+        }
+      }
+
+      store[key] = {
+        host: String(connection.host),
+        port: Number(connection.port) || 5432,
+        database: String(connection.database),
+        user: String(connection.user),
+        schema: typeof connection.schema === "string" && connection.schema.trim() ? connection.schema.trim() : undefined,
+        ssl: Boolean(connection.ssl),
+        encryptedPassword,
+      };
+
+      await writeDbConnectionsStore(store);
+      return true;
+    },
+  );
+
+  ipcMain.handle("qbm:get-app-settings", async (): Promise<AppSettings> => {
+    return readAppSettings();
+  });
+
+  ipcMain.handle(
+    "qbm:save-app-settings",
+    async (_event, partial: unknown): Promise<AppSettings> => {
+      return updateAppSettings(partial);
+    },
+  );
+}
+
+
+function getSettingsFilePath(): string {
+  return path.join(app.getPath("userData"), "settings.json");
+}
+
+const DEFAULT_APP_SETTINGS: AppSettings = {
+  language: "en",
+  hasCompletedFirstRun: false,
+};
+
+async function readAppSettings(): Promise<AppSettings> {
+  const settingsPath = getSettingsFilePath();
+  try {
+    const data = await readFile(settingsPath, "utf8");
+    const parsed = JSON.parse(data);
+    if (parsed && typeof parsed === "object") {
+      const language = parsed.language === "pt-BR" ? "pt-BR" : "en";
+      const hasCompletedFirstRun = Boolean(parsed.hasCompletedFirstRun);
+      return { language, hasCompletedFirstRun };
+    }
+    return { ...DEFAULT_APP_SETTINGS };
+  } catch {
+    return { ...DEFAULT_APP_SETTINGS };
+  }
+}
+
+async function updateAppSettings(partial: unknown): Promise<AppSettings> {
+  const current = await readAppSettings();
+  const next: AppSettings = { ...current };
+
+  if (isRecord(partial)) {
+    if (partial.language === "en" || partial.language === "pt-BR") {
+      next.language = partial.language;
+    }
+    if (typeof partial.hasCompletedFirstRun === "boolean") {
+      next.hasCompletedFirstRun = partial.hasCompletedFirstRun;
+    }
+  }
+
+  const settingsPath = getSettingsFilePath();
+  await writeFile(settingsPath, JSON.stringify(next, null, 2), "utf8");
+  return next;
+}
+
+function getDbConnectionsFilePath(): string {
+  return path.join(app.getPath("userData"), "db-connections.json");
+}
+
+type StoredDbConnection = {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  schema?: string;
+  ssl?: boolean;
+  encryptedPassword?: string;
+};
+
+type DbConnectionsStore = Record<string, StoredDbConnection>;
+
+async function readDbConnectionsStore(): Promise<DbConnectionsStore> {
+  const storePath = getDbConnectionsFilePath();
+  try {
+    const data = await readFile(storePath, "utf8");
+    const parsed = JSON.parse(data);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as DbConnectionsStore;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeDbConnectionsStore(store: DbConnectionsStore): Promise<void> {
+  const storePath = getDbConnectionsFilePath();
+  await writeFile(storePath, JSON.stringify(store, null, 2), "utf8");
 }
 
 async function writeProjectFile(
@@ -377,7 +771,11 @@ async function writeProjectFile(
     ...project,
     name: nameWithoutExtension,
   };
-  const qbmFile = createQbmFile(updatedProject, flyway, app.getVersion());
+  const sanitizedFlyway: QbmFlywayConfig = {
+    ...flyway,
+    connection: undefined, // Local-first: connection is strictly stored locally on user machine via DPAPI
+  };
+  const qbmFile = createQbmFile(updatedProject, sanitizedFlyway, app.getVersion());
   const serializedProject = JSON.stringify(qbmFile, null, 2);
   await writeFileAtomically(filePath, serializedProject);
 }
@@ -462,12 +860,32 @@ function configureApplicationMenu() {
 
   if (process.platform === "darwin") {
     // macOS sempre tem a barra global do sistema.
-    // Aqui deixamos o menu o mais vazio/limpo possível.
+    // Mantemos os itens mínimos necessários para atalhos nativos (Cmd+Q e Edit).
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([
         {
-          label: "Qube Modeler",
-          submenu: [],
+          label: app.name,
+          submenu: [
+            { role: "about" },
+            { type: "separator" },
+            { role: "hide" },
+            { role: "hideOthers" },
+            { role: "unhide" },
+            { type: "separator" },
+            { role: "quit" },
+          ],
+        },
+        {
+          label: "Edit",
+          submenu: [
+            { role: "undo" },
+            { role: "redo" },
+            { type: "separator" },
+            { role: "cut" },
+            { role: "copy" },
+            { role: "paste" },
+            { role: "selectAll" },
+          ],
         },
       ]),
     );
@@ -481,6 +899,7 @@ function configureApplicationMenu() {
 
 function createWindow() {
   isWindowCloseConfirmed = false;
+  shouldQuitAfterClose = false;
   rendererReadyForOpenFileRequests = false;
   closeRequestFallbackTimer = null;
   const state = loadWindowState();
@@ -531,6 +950,7 @@ function createWindow() {
   mainWindow.on("close", (event) => {
     if (isWindowCloseConfirmed) return;
     event.preventDefault();
+    shouldQuitAfterClose = isBeforeQuitActive;
     mainWindow?.webContents.send("qbm:close-requested");
     if (closeRequestFallbackTimer) return;
     closeRequestFallbackTimer = setTimeout(async () => {
@@ -568,11 +988,22 @@ function createWindow() {
       closeRequestFallbackTimer = null;
     }
     mainWindow = null;
+    if (shouldQuitAfterClose) {
+      shouldQuitAfterClose = false;
+      app.quit();
+    }
   });
 }
 
+app.on("before-quit", () => {
+  isBeforeQuitActive = true;
+  setImmediate(() => {
+    isBeforeQuitActive = false;
+  });
+});
+
 app.whenReady().then(() => {
-  if (process.platform === "darwin") {
+  if (process.platform === "darwin" && !app.isPackaged) {
     app.dock?.setIcon(nativeImage.createFromPath(appIconPath));
   }
   configureApplicationMenu();

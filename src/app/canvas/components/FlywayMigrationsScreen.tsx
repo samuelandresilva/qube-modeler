@@ -9,19 +9,27 @@ import {
   getLastFlywayVersion,
 } from "@/core/qbm/qbm-flyway";
 import { generatePostgresSql } from "@/core/sql/postgres-generator";
-import { ArrowLeft } from "lucide-react";
-import { useState } from "react";
+import { ArrowLeft, Folder, FolderOpen, RefreshCw, Database, Wrench } from "lucide-react";
+import { useState, useEffect, useCallback, useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import "../styles/FlywayMigrationsScreen.css";
 import { CanvasModal } from "./CanvasModal";
 import { FlywayMigrationsDetails } from "./FlywayMigrationsDetails";
 import { FlywayMigrationsTable } from "./FlywayMigrationsTable";
 import { MessageDialog } from "./MessageDialog";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { DatabaseConnectionModal } from "./DatabaseConnectionModal";
 import { SqlEditor } from "@/app/shared/components/SqlEditor";
+import type { FlywayHistoryRecord } from "@/core/qbm/ipc-types";
 
 type FlywayMigrationsScreenProps = {
   qbmFile: QbmFile;
   onBack: () => void;
   onConfirmMigration: (newVersion: QbmFlywayVersion) => void;
+  onUpdateMigrationsDirectory?: (directoryPath: string | undefined) => void;
+  onUpdateDatabaseConnection?: (connection: import("@/core/qbm/qbm-file").QbmDatabaseConnectionConfig | undefined) => void;
+  onDeleteLastMigration?: () => void;
+  onSaveProject?: () => Promise<boolean>;
 };
 
 type PreviewState = {
@@ -63,9 +71,12 @@ export function FlywayMigrationsScreen({
   qbmFile,
   onBack,
   onConfirmMigration,
+  onUpdateMigrationsDirectory,
+  onUpdateDatabaseConnection,
+  onDeleteLastMigration,
+  onSaveProject,
 }: FlywayMigrationsScreenProps) {
-
-
+  const { t } = useTranslation(["flyway", "common"]);
   const [selectedVersion, setSelectedVersion] = useState<QbmFlywayVersion | null>(null);
   const [previewData, setPreviewData] = useState<PreviewState | null>(null);
   const [destructiveChangesAccepted, setDestructiveChangesAccepted] = useState(false);
@@ -76,10 +87,246 @@ export function FlywayMigrationsScreen({
   const [descriptionInput, setDescriptionInput] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [exportErrorMessage, setExportErrorMessage] = useState<string | null>(null);
+  const [exportSuccessMessage, setExportSuccessMessage] = useState<string | null>(null);
+
+  // Directory & synchronization state
+  const migrationsDirectory = qbmFile.flyway.migrationsDirectory;
+  const [diskFileNames, setDiskFileNames] = useState<Set<string>>(new Set());
+  const [isLoadingDiskFiles, setIsLoadingDiskFiles] = useState(false);
+  const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
+
+  // Database Connection & Flyway schema history state
+  const dbConfig = qbmFile.flyway.connection;
+  const [isDbModalOpen, setIsDbModalOpen] = useState(false);
+  const [dbHistory, setDbHistory] = useState<FlywayHistoryRecord[]>([]);
+  const [isLoadingDbHistory, setIsLoadingDbHistory] = useState(false);
+  const [dbErrorMessage, setDbErrorMessage] = useState<string | null>(null);
+  const [isRepairingDb, setIsRepairingDb] = useState(false);
 
   const versions = getFlywayVersions(qbmFile);
   const lastVersion = getLastFlywayVersion(qbmFile);
   const totalCount = versions.length;
+
+  const refreshDiskFiles = useCallback(async () => {
+    if (!migrationsDirectory) {
+      setDiskFileNames(new Set());
+      return;
+    }
+    const api = window.qubeModeler;
+    if (!api) return;
+
+    setIsLoadingDiskFiles(true);
+    try {
+      const res = await api.getDirectoryFiles(migrationsDirectory);
+      if ("files" in res && Array.isArray(res.files)) {
+        setDiskFileNames(new Set(res.files));
+      }
+    } catch (err) {
+      console.error("Failed to read directory files:", err);
+    } finally {
+      setIsLoadingDiskFiles(false);
+    }
+  }, [migrationsDirectory]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!migrationsDirectory) {
+      return;
+    }
+    const api = window.qubeModeler;
+    if (!api) return;
+
+    api.getDirectoryFiles(migrationsDirectory).then((res) => {
+      if (cancelled) return;
+      if ("files" in res && Array.isArray(res.files)) {
+        setDiskFileNames(new Set(res.files));
+      }
+    }).catch((err) => {
+      if (!cancelled) console.error("Failed to read directory files:", err);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [migrationsDirectory]);
+
+  const pendingVersions = useMemo(() => {
+    if (!migrationsDirectory) return [];
+    return versions.filter((v) => !diskFileNames.has(v.fileName));
+  }, [versions, diskFileNames, migrationsDirectory]);
+
+  const dbHistoryMap = useMemo(() => {
+    const map = new Map<string, FlywayHistoryRecord>();
+    for (const record of dbHistory) {
+      if (record.version) {
+        map.set(record.version, record);
+      }
+    }
+    return map;
+  }, [dbHistory]);
+
+  const refreshDbHistory = useCallback(async () => {
+    if (!dbConfig) {
+      setDbHistory([]);
+      return;
+    }
+    const api = window.qubeModeler;
+    if (!api) return;
+
+    setIsLoadingDbHistory(true);
+    setDbErrorMessage(null);
+    try {
+      const res = await api.fetchFlywayHistory(dbConfig);
+      if (res.success) {
+        setDbHistory(res.history);
+      } else {
+        setDbErrorMessage(res.error);
+      }
+    } catch (err) {
+      setDbErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsLoadingDbHistory(false);
+    }
+  }, [dbConfig]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!dbConfig) {
+      return;
+    }
+    const api = window.qubeModeler;
+    if (!api) return;
+
+    api.fetchFlywayHistory(dbConfig).then((res) => {
+      if (cancelled) return;
+      if (res.success) {
+        setDbHistory(res.history);
+      } else {
+        setDbErrorMessage(res.error);
+      }
+    }).catch((err) => {
+      if (!cancelled) setDbErrorMessage(err instanceof Error ? err.message : String(err));
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [dbConfig]);
+
+  const handleRepairDb = async () => {
+    if (!dbConfig) return;
+    const api = window.qubeModeler;
+    if (!api) return;
+
+    setIsRepairingDb(true);
+    try {
+      const res = await api.repairFlywayFailedMigrations(dbConfig);
+      if (res.success) {
+        setExportSuccessMessage(res.message);
+        await refreshDbHistory();
+      } else {
+        setDbErrorMessage(res.error);
+      }
+    } catch (err) {
+      setDbErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsRepairingDb(false);
+    }
+  };
+
+  const handleSelectDirectory = async () => {
+    const api = window.qubeModeler;
+    if (!api) {
+      setExportErrorMessage("Electron API is not available.");
+      return;
+    }
+    try {
+      const result = await api.selectDirectory();
+      if (!result.canceled && "directoryPath" in result) {
+        onUpdateMigrationsDirectory?.(result.directoryPath);
+      } else if (!result.canceled && "error" in result) {
+        setExportErrorMessage(result.error);
+      }
+    } catch (err) {
+      setExportErrorMessage(`Error selecting directory: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleExportBatch = async (versionsToExport: QbmFlywayVersion[]) => {
+    if (!migrationsDirectory) {
+      setExportErrorMessage("No migrations directory configured.");
+      return;
+    }
+    if (versionsToExport.length === 0) return;
+
+    if (onSaveProject) {
+      const saved = await onSaveProject();
+      if (!saved) {
+        setExportErrorMessage("The project file (.qbm) could not be saved. Migration files were not exported.");
+        return;
+      }
+    }
+
+    const api = window.qubeModeler;
+    if (!api) {
+      setExportErrorMessage("Electron API is not available.");
+      return;
+    }
+
+    try {
+      const files = versionsToExport.map((v) => ({
+        fileName: v.fileName,
+        sql: buildFlywayVersionSql(v),
+      }));
+
+      const res = await api.exportMigrationsBatch({
+        directoryPath: migrationsDirectory,
+        files,
+      });
+
+      if ("error" in res && res.error) {
+        setExportErrorMessage(res.error);
+      } else if ("count" in res) {
+        setExportSuccessMessage(
+          res.count === 1
+            ? `1 migration saved to folder successfully.`
+            : `${res.count} migrations saved to folder successfully.`
+        );
+        await refreshDiskFiles();
+      }
+    } catch (err) {
+      setExportErrorMessage(`Error saving migrations to folder: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleSaveSelectedToDirectory = async () => {
+    if (!selectedVersion) return;
+    await handleExportBatch([selectedVersion]);
+  };
+
+  const handleExportAllToDirectory = async () => {
+    await handleExportBatch(versions);
+  };
+
+  const handleExportPendingToDirectory = async () => {
+    await handleExportBatch(pendingVersions);
+  };
+
+  const handleDeleteLastMigrationClick = () => {
+    if (lastVersion && dbHistoryMap.get(lastVersion.version)?.success) {
+      setExportErrorMessage(
+        `Cannot delete migration "${lastVersion.fileName}" because it has already been applied to the database.`
+      );
+      return;
+    }
+    setIsConfirmDeleteOpen(true);
+  };
+
+  const handleConfirmDeleteLastMigration = () => {
+    setIsConfirmDeleteOpen(false);
+    onDeleteLastMigration?.();
+    setSelectedVersion(null);
+  };
 
   const hasContent = qbmFile.project.schemas.some(
     (s) => s.tables.length > 0 || s.sequences.length > 0
@@ -369,22 +616,143 @@ export function FlywayMigrationsScreen({
           <button
             className="flyway-back-button"
             onClick={onBack}
-            title="Back to canvas"
+            title={t("flyway:header.backToModel")}
             type="button"
           >
             <ArrowLeft size={18} strokeWidth={2.4} />
-            <span>Back to model</span>
+            <span>{t("flyway:header.backToModel")}</span>
           </button>
           <div className="flyway-header__title-container">
-            <h1 className="flyway-header__title">Flyway Migrations</h1>
+            <h1 className="flyway-header__title">{t("flyway:header.title")}</h1>
             <p className="flyway-header__subtitle">
-              Manage database schema migrations and history snapshots.
+              {t("flyway:header.subtitle")}
             </p>
           </div>
         </div>
       </header>
 
       <main className="flyway-main-content">
+        <div className="flyway-directory-bar">
+          <div className="flyway-directory-bar__info">
+            <Folder className="flyway-directory-bar__icon" size={20} />
+            <div className="flyway-directory-bar__text">
+              <span className="flyway-directory-bar__label">{t("flyway:directory.targetLabel")}</span>
+              {migrationsDirectory ? (
+                <span className="flyway-directory-bar__path" title={migrationsDirectory}>
+                  {migrationsDirectory}
+                </span>
+              ) : (
+                <span className="flyway-directory-bar__path flyway-directory-bar__path--empty">
+                  {t("flyway:directory.noDirectoryDescription")}
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="flyway-directory-bar__actions">
+            {migrationsDirectory && (
+              <>
+                <button
+                  type="button"
+                  className="flyway-button flyway-button--secondary"
+                  onClick={() => void refreshDiskFiles()}
+                  disabled={isLoadingDiskFiles}
+                  title={t("flyway:directory.refresh")}
+                >
+                  <RefreshCw size={14} className={isLoadingDiskFiles ? "animate-spin" : ""} style={{ marginRight: 6 }} />
+                  {t("flyway:directory.refresh")}
+                </button>
+                {pendingVersions.length > 0 && (
+                  <button
+                    type="button"
+                    className="flyway-button flyway-button--primary"
+                    onClick={() => void handleExportPendingToDirectory()}
+                    title={t("flyway:directory.savePending", { count: pendingVersions.length })}
+                  >
+                    {t("flyway:directory.savePending", { count: pendingVersions.length })}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="flyway-button flyway-button--secondary"
+                  onClick={() => void handleExportAllToDirectory()}
+                  title={t("flyway:directory.saveAll")}
+                  disabled={versions.length === 0}
+                >
+                  {t("flyway:directory.saveAll")}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="flyway-button flyway-button--secondary"
+              onClick={() => void handleSelectDirectory()}
+            >
+              <FolderOpen size={14} style={{ marginRight: 6 }} />
+              {migrationsDirectory ? t("flyway:directory.change") : t("flyway:directory.select")}
+            </button>
+          </div>
+        </div>
+
+        {/* Database Connection Bar */}
+        <div className="flyway-directory-bar" style={{ borderColor: dbConfig ? "rgba(16, 185, 129, 0.4)" : "var(--color-border)" }}>
+          <div className="flyway-directory-bar__info">
+            <Database className="flyway-directory-bar__icon" size={20} style={{ color: dbConfig ? "#10b981" : "var(--color-text-muted)" }} />
+            <div className="flyway-directory-bar__text">
+              <span className="flyway-directory-bar__label">{t("flyway:database.liveTitle")}</span>
+              {dbConfig ? (
+                <span className="flyway-directory-bar__path" title={`${dbConfig.user}@${dbConfig.host}:${dbConfig.port}/${dbConfig.database}`}>
+                  {dbConfig.user}@{dbConfig.host}:{dbConfig.port}/{dbConfig.database} (schema: {dbConfig.schema || "public"})
+                  {dbHistory.length > 0 && ` • ${dbHistory.length} migration(s) recorded in DB`}
+                </span>
+              ) : (
+                <span className="flyway-directory-bar__path flyway-directory-bar__path--empty">
+                  {t("flyway:database.optionalNotice")}
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="flyway-directory-bar__actions">
+            {dbConfig && (
+              <>
+                <button
+                  type="button"
+                  className="flyway-button flyway-button--secondary"
+                  onClick={() => void refreshDbHistory()}
+                  disabled={isLoadingDbHistory}
+                  title={t("flyway:database.refreshDb")}
+                >
+                  <RefreshCw size={14} className={isLoadingDbHistory ? "animate-spin" : ""} style={{ marginRight: 6 }} />
+                  {t("flyway:database.refreshDb")}
+                </button>
+                <button
+                  type="button"
+                  className="flyway-button flyway-button--secondary"
+                  onClick={() => void handleRepairDb()}
+                  disabled={isRepairingDb}
+                  title={t("flyway:database.repairFailed")}
+                >
+                  <Wrench size={14} style={{ marginRight: 6 }} />
+                  {t("flyway:database.repairFailed")}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="flyway-button flyway-button--secondary"
+              onClick={() => setIsDbModalOpen(true)}
+            >
+              <Database size={14} style={{ marginRight: 6 }} />
+              {dbConfig ? t("flyway:database.settings") : t("flyway:database.connect")}
+            </button>
+          </div>
+        </div>
+
+        {dbErrorMessage && (
+          <div style={{ margin: "-8px 0 16px 0", padding: "8px 14px", backgroundColor: "rgba(239, 68, 68, 0.15)", border: "1px solid rgba(239, 68, 68, 0.3)", borderRadius: "var(--radius-sm)", color: "#ef4444", fontSize: 12 }}>
+            <strong>{t("flyway:database.errorTitle")}</strong> {dbErrorMessage}
+          </div>
+        )}
+
         <div className="flyway-layout-container">
           <div className="flyway-layout-grid">
             <div className="flyway-column-left">
@@ -392,6 +760,9 @@ export function FlywayMigrationsScreen({
                 <FlywayMigrationsTable
                   versions={versions}
                   selectedVersion={selectedVersion}
+                  diskFiles={migrationsDirectory ? diskFileNames : undefined}
+                  dbHistoryMap={dbConfig ? dbHistoryMap : undefined}
+                  hasDbConnection={!!dbConfig}
                   onSelectVersion={setSelectedVersion}
                 />
               </div>
@@ -403,11 +774,17 @@ export function FlywayMigrationsScreen({
                     selectedVersion={selectedVersion}
                     onViewSql={() => setIsSqlModalOpen(true)}
                     onExportSql={handleExportSql}
+                    onSaveToDirectory={migrationsDirectory ? handleSaveSelectedToDirectory : undefined}
+                    onDeleteLastVersion={handleDeleteLastMigrationClick}
+                    isLastVersion={lastVersion?.id === selectedVersion.id}
+                    hasMigrationsDirectory={!!migrationsDirectory}
+                    isSavedInDirectory={diskFileNames.has(selectedVersion.fileName)}
+                    dbRecord={selectedVersion ? dbHistoryMap.get(selectedVersion.version) : undefined}
                   />
                 ) : (
                   <div className="flyway-selected-details-panel flyway-selected-details-panel--empty">
-                    <h3 className="flyway-details-title" style={{ color: "var(--color-text-muted)", marginTop: 0 }}>No migration selected</h3>
-                    <p className="flyway-details-text">Select a migration from the list to view its details, generated SQL, and manual scripts.</p>
+                    <h3 className="flyway-details-title" style={{ color: "var(--color-text-muted)", marginTop: 0 }}>{t("flyway:details.noSelectionTitle")}</h3>
+                    <p className="flyway-details-text">{t("flyway:details.noSelectionMessage")}</p>
                   </div>
                 )}
               </div>
@@ -416,13 +793,13 @@ export function FlywayMigrationsScreen({
               {isFormOpen ? (
                 <form onSubmit={handleConfirmSubmit} className="flyway-details-panel">
                   <div className="flyway-details-header">
-                    <span className="flyway-details-badge">Confirm Migration</span>
-                    <h3 className="flyway-details-title">Define Migration Metadata</h3>
+                    <span className="flyway-details-badge">{t("flyway:confirm.badge")}</span>
+                    <h3 className="flyway-details-title">{t("flyway:confirm.title")}</h3>
                   </div>
 
                   <div className="flyway-form-body">
                     <div className="flyway-form-field">
-                      <label className="flyway-details-label" htmlFor="migration-version">Version</label>
+                      <label className="flyway-details-label" htmlFor="migration-version">{t("flyway:confirm.version")}</label>
                       <input
                         id="migration-version"
                         type="text"
@@ -437,7 +814,7 @@ export function FlywayMigrationsScreen({
                     </div>
 
                     <div className="flyway-form-field">
-                      <label className="flyway-details-label" htmlFor="migration-desc">Description</label>
+                      <label className="flyway-details-label" htmlFor="migration-desc">{t("flyway:confirm.description")}</label>
                       <input
                         id="migration-desc"
                         type="text"
@@ -452,7 +829,7 @@ export function FlywayMigrationsScreen({
                     </div>
 
                     <div className="flyway-preview-filename-box">
-                      <span className="flyway-details-label">Target File Name</span>
+                      <span className="flyway-details-label">{t("flyway:confirm.targetFileName")}</span>
                       <span className="flyway-preview-filename-value">
                         {buildFlywayFileName(versionInput, descriptionInput)}
                       </span>
@@ -461,19 +838,19 @@ export function FlywayMigrationsScreen({
                     {/* Manual Scripts Editable Section inside Form */}
                     <div className="flyway-manual-scripts-section" style={{ borderTop: "1px solid var(--color-border)", paddingTop: "16px", marginTop: "8px" }}>
                       <div className="flyway-manual-scripts-header">
-                        <span className="flyway-details-label">Manual scripts</span>
+                        <span className="flyway-details-label">{t("flyway:details.manualScripts")}</span>
                         <button
                           className="flyway-button flyway-button--primary flyway-button--small"
                           type="button"
                           onClick={handleOpenAddScriptForm}
                         >
-                          Add manual script
+                          {t("flyway:details.addManualScript")}
                         </button>
                       </div>
 
                       {tempManualScripts.length === 0 ? (
                         <p className="flyway-manual-scripts-empty">
-                          No manual scripts configured for this migration.
+                          {t("flyway:details.noManualScripts")}
                         </p>
                       ) : (
                         <div className="flyway-manual-scripts-list">
@@ -491,7 +868,7 @@ export function FlywayMigrationsScreen({
                                   <span className={`flyway-manual-script-item__badge flyway-manual-script-item__badge--${script.execution}`}>
                                     {script.execution}
                                   </span>
-                                  <span className="flyway-manual-script-item__order">Order: {script.order}</span>
+                                  <span className="flyway-manual-script-item__order">{t("flyway:details.order", { order: script.order })}</span>
                                 </div>
                                 <div className="flyway-manual-script-item__actions">
                                   <button
@@ -499,14 +876,14 @@ export function FlywayMigrationsScreen({
                                     type="button"
                                     onClick={() => handleOpenEditScriptForm(script)}
                                   >
-                                    Edit
+                                    {t("common:actions.edit")}
                                   </button>
                                   <button
                                     className="flyway-button flyway-button--secondary flyway-button--small flyway-button--danger"
                                     type="button"
                                     onClick={() => handleDeleteTempManualScript(script.id)}
                                   >
-                                    Delete
+                                    {t("common:actions.delete")}
                                   </button>
                                 </div>
                               </div>
@@ -529,21 +906,21 @@ export function FlywayMigrationsScreen({
                       type="button"
                       onClick={handleCloseForm}
                     >
-                      Cancel
+                      {t("common:actions.cancel")}
                     </button>
                     <button
                       className="flyway-button flyway-button--primary"
                       type="submit"
                     >
-                      Confirm migration
+                      {t("flyway:confirm.button")}
                     </button>
                   </div>
                 </form>
               ) : previewData ? (
                 <div className="flyway-details-panel">
                   <div className="flyway-details-header">
-                    <span className="flyway-details-badge">Migration Preview</span>
-                    <h3 className="flyway-details-title">SQL Migration Details</h3>
+                    <span className="flyway-details-badge">{t("flyway:preview.badge")}</span>
+                    <h3 className="flyway-details-title">{t("flyway:preview.title")}</h3>
                   </div>
 
                   {(() => {
@@ -556,23 +933,23 @@ export function FlywayMigrationsScreen({
                       <>
                         <div className="flyway-preview-meta-info">
                           <div className="flyway-preview-meta-row">
-                            <span className="flyway-preview-meta-label">Base Migration:</span>
+                            <span className="flyway-preview-meta-label">{t("flyway:preview.baseMigration")}</span>
                             <span className="flyway-preview-meta-value">{lastVersion?.fileName || "None"}</span>
                           </div>
                           <div className="flyway-preview-meta-row">
-                            <span className="flyway-preview-meta-label">Safe Ops:</span>
+                            <span className="flyway-preview-meta-label">{t("flyway:preview.safeOps")}</span>
                             <span className="flyway-preview-meta-value" style={{ color: "var(--color-accent)", fontWeight: "bold" }}>{safeOpsCount}</span>
                           </div>
                           <div className="flyway-preview-meta-row">
-                            <span className="flyway-preview-meta-label">Warning Ops:</span>
+                            <span className="flyway-preview-meta-label">{t("flyway:preview.warningOps")}</span>
                             <span className="flyway-preview-meta-value" style={{ color: "#eab308", fontWeight: "bold" }}>{warningOps.length}</span>
                           </div>
                           <div className="flyway-preview-meta-row">
-                            <span className="flyway-preview-meta-label">Destructive Ops:</span>
+                            <span className="flyway-preview-meta-label">{t("flyway:preview.destructiveOps")}</span>
                             <span className="flyway-preview-meta-value" style={{ color: "#ef4444", fontWeight: "bold" }}>{destructiveOps.length}</span>
                           </div>
                           <div className="flyway-preview-meta-row">
-                            <span className="flyway-preview-meta-label">Unsupported Ops:</span>
+                            <span className="flyway-preview-meta-label">{t("flyway:preview.unsupportedOps")}</span>
                             <span className={`flyway-preview-meta-value ${unsupportedOpsCount > 0 ? "flyway-preview-meta-value--warning" : ""}`}>
                               {unsupportedOpsCount}
                             </span>
@@ -581,8 +958,8 @@ export function FlywayMigrationsScreen({
 
                         {previewData.noChanges && (
                           <div className="flyway-preview-message flyway-preview-message--info">
-                            <strong>No pending changes</strong>
-                            <p>No changes detected between the last migration snapshot and the current model.</p>
+                            <strong>{t("flyway:preview.noPendingChanges")}</strong>
+                            <p>{t("flyway:preview.noChangesDetected")}</p>
                           </div>
                         )}
 
@@ -595,8 +972,8 @@ export function FlywayMigrationsScreen({
 
                         {warningOps.length > 0 && (
                           <div className="flyway-preview-message" style={{ borderLeft: "4px solid #eab308", background: "rgba(234, 179, 8, 0.05)", padding: "12px", borderRadius: "8px", margin: "16px 0" }}>
-                            <strong style={{ color: "#eab308", fontSize: "14px" }}>Warning Changes Detected</strong>
-                            <p style={{ margin: "4px 0 8px 0", fontSize: "13px", color: "var(--color-text-muted)" }}>These operations rename or alter schema elements:</p>
+                            <strong style={{ color: "#eab308", fontSize: "14px" }}>{t("flyway:preview.warningChangesDetected")}</strong>
+                            <p style={{ margin: "4px 0 8px 0", fontSize: "13px", color: "var(--color-text-muted)" }}>{t("flyway:preview.warningDescription")}</p>
                             <ul className="flyway-warning-list">
                               {warningOps.map((op, idx) => {
                                 const opCast = op as {
@@ -649,8 +1026,8 @@ export function FlywayMigrationsScreen({
 
                         {destructiveOps.length > 0 && (
                           <div className="flyway-preview-message" style={{ borderLeft: "4px solid #ef4444", background: "rgba(239, 68, 68, 0.05)", padding: "12px", borderRadius: "8px", margin: "16px 0" }}>
-                            <strong style={{ color: "#ef4444", fontSize: "14px" }}>CRITICAL: Destructive Changes Detected</strong>
-                            <p style={{ margin: "4px 0 8px 0", fontSize: "13px", color: "var(--color-text-muted)" }}>The following operations will drop objects and may result in permanent data loss:</p>
+                            <strong style={{ color: "#ef4444", fontSize: "14px" }}>{t("flyway:preview.criticalDestructiveDetected")}</strong>
+                            <p style={{ margin: "4px 0 8px 0", fontSize: "13px", color: "var(--color-text-muted)" }}>{t("flyway:preview.destructiveDescription")}</p>
                             <ul className="flyway-unsupported-list" style={{ paddingLeft: "20px", marginBottom: "12px" }}>
                               {destructiveOps.map((op, idx) => {
                                 const opCast = op as {
@@ -677,15 +1054,15 @@ export function FlywayMigrationsScreen({
                                 onChange={(e) => setDestructiveChangesAccepted(e.target.checked)}
                                 style={{ width: "16px", height: "16px", cursor: "pointer" }}
                               />
-                              I understand this migration may cause data loss.
+                              {t("flyway:preview.dataLossConfirmation")}
                             </label>
                           </div>
                         )}
 
                         {unsupportedOpsCount > 0 && (
                           <div className="flyway-preview-message flyway-preview-message--warning">
-                            <strong>Unsupported Changes Detected</strong>
-                            <p>The following changes are unsupported in migrations. Please use manual scripts or adjust the model:</p>
+                            <strong>{t("flyway:preview.unsupportedChangesDetected")}</strong>
+                            <p>{t("flyway:preview.unsupportedDescription")}</p>
                             <ul className="flyway-unsupported-list">
                               {previewData.diff.unsupportedOperations.map((op, idx) => (
                                 <li key={idx}>
@@ -701,7 +1078,7 @@ export function FlywayMigrationsScreen({
 
                   {previewData.sql && (
                     <div className="flyway-sql-preview-container">
-                      <span className="flyway-details-label">Generated SQL Preview</span>
+                      <span className="flyway-details-label">{t("flyway:preview.generatedSqlPreview")}</span>
                       <pre className="flyway-sql-preview">
                         <code>{previewData.sql}</code>
                       </pre>
@@ -714,7 +1091,7 @@ export function FlywayMigrationsScreen({
                       type="button"
                       onClick={() => setPreviewData(null)}
                     >
-                      Close preview
+                      {t("flyway:preview.closePreview")}
                     </button>
                     <button
                       className="flyway-button flyway-button--primary"
@@ -722,7 +1099,7 @@ export function FlywayMigrationsScreen({
                       onClick={handleOpenConfirmForm}
                       disabled={!isConfirmEnabled}
                     >
-                      Confirm migration
+                      {t("flyway:confirm.button")}
                     </button>
                   </div>
                 </div>
@@ -754,7 +1131,7 @@ export function FlywayMigrationsScreen({
 
       {exportErrorMessage && (
         <MessageDialog
-          title="Export error"
+          title={t("common:dialogs.errorTitle")}
           message={exportErrorMessage}
           onClose={() => setExportErrorMessage(null)}
         />
@@ -762,13 +1139,13 @@ export function FlywayMigrationsScreen({
 
       {isScriptModalOpen && (
         <CanvasModal
-          title={editingScript ? "Edit manual script" : "Add manual script"}
+          title={editingScript ? t("flyway:scripts.editTitle") : t("flyway:scripts.addTitle")}
           onClose={() => setIsScriptModalOpen(false)}
           elevated
         >
           <form onSubmit={handleSubmitScriptForm} className="canvas-modal-form">
             <label>
-              <span>Name</span>
+              <span>{t("flyway:scripts.name")}</span>
               <input
                 type="text"
                 placeholder="e.g. create extra index"
@@ -779,18 +1156,18 @@ export function FlywayMigrationsScreen({
 
             <div className="canvas-modal-form__row">
               <label>
-                <span>Execution</span>
+                <span>{t("flyway:scripts.execution")}</span>
                 <select
                   value={formScriptExecution}
                   onChange={(e) => handleScriptExecutionChange(e.target.value as "before" | "after")}
                 >
-                  <option value="before">Before generated SQL</option>
-                  <option value="after">After generated SQL</option>
+                  <option value="before">{t("flyway:scripts.executionBefore")}</option>
+                  <option value="after">{t("flyway:scripts.executionAfter")}</option>
                 </select>
               </label>
 
               <label>
-                <span>Order</span>
+                <span>{t("flyway:scripts.order")}</span>
                 <input
                   type="number"
                   min="0"
@@ -803,29 +1180,86 @@ export function FlywayMigrationsScreen({
               </label>
             </div>
 
-            <label>
-              <span>SQL script</span>
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px",
+                width: "100%",
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
+              <span
+                style={{
+                  color: "var(--color-text-muted)",
+                  fontSize: "12px",
+                  fontWeight: 800,
+                  textTransform: "uppercase",
+                }}
+              >
+                {t("flyway:scripts.sqlScript")}
+              </span>
               <SqlEditor
                 value={formScriptSql}
                 onChange={(val) => setFormScriptSql(val)}
                 placeholder="CREATE INDEX ..."
-                height="150px"
+                height="180px"
               />
-            </label>
+            </div>
 
             {scriptFormError && <p className="canvas-modal-error">{scriptFormError}</p>}
 
             <div className="canvas-modal-actions">
               <button type="button" onClick={() => setIsScriptModalOpen(false)}>
-                Cancel
+                {t("common:actions.cancel")}
               </button>
               <button type="submit">
-                {editingScript ? "Save changes" : "Add script"}
+                {editingScript ? t("common:actions.save") : t("flyway:details.addManualScript")}
               </button>
             </div>
           </form>
         </CanvasModal>
       )}
+
+      {exportErrorMessage && (
+        <MessageDialog
+          title={t("common:dialogs.errorTitle")}
+          message={exportErrorMessage}
+          onClose={() => setExportErrorMessage(null)}
+        />
+      )}
+
+      {exportSuccessMessage && (
+        <MessageDialog
+          title={t("common:status.success")}
+          message={exportSuccessMessage}
+          onClose={() => setExportSuccessMessage(null)}
+        />
+      )}
+
+      {isConfirmDeleteOpen && lastVersion && (
+        <ConfirmDialog
+          message={t("flyway:details.deleteConfirmMessage", { fileName: lastVersion.fileName })}
+          confirmLabel={t("flyway:details.deleteConfirmTitle")}
+          onConfirm={handleConfirmDeleteLastMigration}
+          onCancel={() => setIsConfirmDeleteOpen(false)}
+        />
+      )}
+
+      <DatabaseConnectionModal
+        isOpen={isDbModalOpen}
+        currentConfig={dbConfig}
+        onClose={() => setIsDbModalOpen(false)}
+        onSave={(newConfig) => {
+          onUpdateDatabaseConnection?.(newConfig);
+          if (newConfig) {
+            void refreshDbHistory();
+          } else {
+            setDbHistory([]);
+          }
+        }}
+      />
     </div>
   );
 }

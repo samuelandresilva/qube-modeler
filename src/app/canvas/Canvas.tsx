@@ -1,6 +1,7 @@
 import {
   Background,
   Controls,
+  PanOnScrollMode,
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
@@ -62,6 +63,7 @@ type CanvasProps = {
   finishFileOperation: () => void;
   onFileOperationError: (message: string) => void;
   onViewFlyway?: () => void;
+  onOpenSettings?: () => void;
   onCommitHistory: (currentProject: DatabaseProject) => void;
   canUndo: boolean;
   canRedo: boolean;
@@ -106,6 +108,7 @@ function CanvasContent({
   finishFileOperation,
   onFileOperationError,
   onViewFlyway,
+  onOpenSettings,
   onCommitHistory,
   onUndo,
   onRedo,
@@ -506,8 +509,12 @@ function CanvasContent({
         onDeleteFunction={deleteFunction}
         onSeeTableOnDiagram={(_schemaId, tableId) => flow.focusTable(tableId)}
         onDeleteTable={deleteTable}
+        onViewTableSql={(_schemaId, tableId) =>
+          setDialog({ kind: "table-sql", tableId })
+        }
         onDeleteView={deleteView}
         onViewFlyway={onViewFlyway}
+        onOpenSettings={onOpenSettings}
       />
       <main className="canvas-main">
         <CanvasToolbar
@@ -581,6 +588,9 @@ function CanvasContent({
             }
             onDeleteTable={() =>
               deleteTable(context.schema.id, context.table.id)
+            }
+            onViewTableSql={() =>
+              setDialog({ kind: "table-sql", tableId: context.table.id })
             }
             onAddColumn={() => setDialog({ kind: "column" })}
             onEditColumn={(columnId) => setDialog({ kind: "column", columnId })}
@@ -787,6 +797,10 @@ function CanvasContent({
           onNodesChange={flow.onNodesChange}
           onEdgesChange={flow.onEdgesChange}
           deleteKeyCode={null}
+          panOnScroll={true}
+          panOnScrollMode={PanOnScrollMode.Free}
+          zoomOnScroll={false}
+          zoomActivationKeyCode={["Control", "Meta"]}
           snapToGrid={snapToGrid}
           snapGrid={[20, 20]}
           nodesConnectable={false}
