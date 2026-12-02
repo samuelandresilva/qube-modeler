@@ -18,7 +18,7 @@
     "title": "Sobre o Qube Modeler",
     "version": "Versão {{version}}",
     "description": "Modelador visual de banco de dados PostgreSQL e gerenciador de migrations Flyway construído com React, Vite e Electron.",
-    "author": "Desenvolvido por Samuel André Silva",
+    "author": "Desenvolvido por Betaqube.dev",
     "license": "Licença MIT"
   }
 }

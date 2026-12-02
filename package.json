@@ -5,7 +5,7 @@
   "author": "Betaqube.dev",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
-  "version": "1.0.0-rc.8",
+  "version": "1.0.0",
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -15,6 +15,7 @@
     "preview": "vite preview",
     "package": "pnpm build && electron-builder",
     "package:mac": "pnpm build && electron-builder --mac",
+    "package:win": "pnpm build && electron-builder --win",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"
@@ -31,7 +32,14 @@
       "build/icon.png"
     ],
     "win": {
-      "target": "nsis",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "icon": "build/icons/app/icon.ico"
     },
     "nsis": {
