@@ -2,7 +2,7 @@
   "name": "qube-modeler",
   "productName": "Qube Modeler",
   "description": "Visual database modeler for PostgreSQL and Flyway migrations.",
-  "author": "Samuel Andre da Silva",
+  "author": "Betaqube.dev",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "version": "1.0.0-rc.8",
@@ -14,6 +14,7 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "package": "pnpm build && electron-builder",
+    "package:mac": "pnpm build && electron-builder --mac",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"
@@ -43,6 +44,25 @@
     },
     "linux": {
       "icon": "build/icons/app/icon.png"
+    },
+    "mac": {
+      "icon": "build/icons/app/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "darkModeSupport": true,
+      "identity": null,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ]
+    },
+    "dmg": {
+      "icon": "build/icons/app/icon.icns",
+      "license": "build/installer/LICENSE.txt"
     },
     "fileAssociations": [
       {

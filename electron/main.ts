@@ -113,6 +113,8 @@ process.env["ELECTRON_DISABLE_SECURITY_WARNINGS"] = "true";
 
 let mainWindow: BrowserWindow | null = null;
 let isWindowCloseConfirmed = false;
+let isBeforeQuitActive = false;
+let shouldQuitAfterClose = false;
 let closeRequestFallbackTimer: NodeJS.Timeout | null = null;
 
 const qbmFileFilter = [{ name: "Qube Modeler Project", extensions: ["qbm"] }];
@@ -858,12 +860,32 @@ function configureApplicationMenu() {
 
   if (process.platform === "darwin") {
     // macOS sempre tem a barra global do sistema.
-    // Aqui deixamos o menu o mais vazio/limpo possível.
+    // Mantemos os itens mínimos necessários para atalhos nativos (Cmd+Q e Edit).
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([
         {
-          label: "Qube Modeler",
-          submenu: [],
+          label: app.name,
+          submenu: [
+            { role: "about" },
+            { type: "separator" },
+            { role: "hide" },
+            { role: "hideOthers" },
+            { role: "unhide" },
+            { type: "separator" },
+            { role: "quit" },
+          ],
+        },
+        {
+          label: "Edit",
+          submenu: [
+            { role: "undo" },
+            { role: "redo" },
+            { type: "separator" },
+            { role: "cut" },
+            { role: "copy" },
+            { role: "paste" },
+            { role: "selectAll" },
+          ],
         },
       ]),
     );
@@ -877,6 +899,7 @@ function configureApplicationMenu() {
 
 function createWindow() {
   isWindowCloseConfirmed = false;
+  shouldQuitAfterClose = false;
   rendererReadyForOpenFileRequests = false;
   closeRequestFallbackTimer = null;
   const state = loadWindowState();
@@ -927,6 +950,7 @@ function createWindow() {
   mainWindow.on("close", (event) => {
     if (isWindowCloseConfirmed) return;
     event.preventDefault();
+    shouldQuitAfterClose = isBeforeQuitActive;
     mainWindow?.webContents.send("qbm:close-requested");
     if (closeRequestFallbackTimer) return;
     closeRequestFallbackTimer = setTimeout(async () => {
@@ -964,11 +988,22 @@ function createWindow() {
       closeRequestFallbackTimer = null;
     }
     mainWindow = null;
+    if (shouldQuitAfterClose) {
+      shouldQuitAfterClose = false;
+      app.quit();
+    }
   });
 }
 
+app.on("before-quit", () => {
+  isBeforeQuitActive = true;
+  setImmediate(() => {
+    isBeforeQuitActive = false;
+  });
+});
+
 app.whenReady().then(() => {
-  if (process.platform === "darwin") {
+  if (process.platform === "darwin" && !app.isPackaged) {
     app.dock?.setIcon(nativeImage.createFromPath(appIconPath));
   }
   configureApplicationMenu();
